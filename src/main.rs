@@ -1,3 +1,4 @@
+mod resp;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -20,10 +21,20 @@ async fn main() {
                         match stream.read(&mut buf).await {
                             Ok(0) => break,
                             Ok(n) => {
-                                if &buf[..n] == b"PING\r\n"
-                                    && stream.write_all(b"+PONG\r\n").await.is_err()
-                                {
-                                    break;
+                                let data = &buf[..n];
+                                if let Some(args) = resp::parse_to_args(data) {
+                                    let command = args[0].to_uppercase();
+                                    if command == "PING" {
+                                        if stream.write_all(b"+PONG\r\n").await.is_err() {
+                                            break;
+                                        }
+                                    } else if command == "ECHO" && args.len() > 1 {
+                                        let response =
+                                            format!("${}\r\n{}\r\n", args[1].len(), args[1]);
+                                        if stream.write_all(response.as_bytes()).await.is_err() {
+                                            break;
+                                        }
+                                    }
                                 }
                             }
                             Err(_) => break,
