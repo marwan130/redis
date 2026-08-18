@@ -1,3 +1,5 @@
+// more on resp specs: https://redis.io/docs/latest/develop/reference/protocol-spec/
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Resp {
     SimpleString(String),
@@ -8,6 +10,13 @@ pub enum Resp {
     Null,
     Boolean(bool),
     Double(f64),
+    BigNumber(String),
+    BulkError(Option<Vec<u8>>),
+    VerbatimString { format: String, data: Vec<u8> },
+    Map(Vec<(Resp, Resp)>),
+    Attributes { attribs: Vec<(Resp, Resp)>, value: Box<Resp> },
+    Set(Vec<Resp>),
+    Push(Vec<Resp>),
 }
 
 pub struct RespParser<'a> {
@@ -117,6 +126,128 @@ impl<'a> RespParser<'a> {
                 let val: f64 = s.parse().ok()?;
                 Some(Resp::Double(val))
             }
+            b'(' => {
+                let line = self.read_line()?;
+                let s = std::str::from_utf8(line).ok()?.to_string();
+                Some(Resp::BigNumber(s))
+            }
+            b'!' => {
+                let line = self.read_line()?;
+                let s = std::str::from_utf8(line).ok()?;
+                let len: isize = s.parse().ok()?;
+                if len == -1 {
+                    Some(Resp::BulkError(None))
+                } else if len >= 0 {
+                    let len = len as usize;
+                    if self.pos + len + 2 > self.input.len() {
+                        return None;
+                    }
+                    let data = &self.input[self.pos..self.pos + len];
+                    self.pos += len;
+                    if self.input[self.pos] == b'\r' && self.input[self.pos + 1] == b'\n' {
+                        self.pos += 2;
+                    } else {
+                        return None;
+                    }
+                    Some(Resp::BulkError(Some(data.to_vec())))
+                } else {
+                    None
+                }
+            }
+            b'=' => {
+                let line = self.read_line()?;
+                let s = std::str::from_utf8(line).ok()?;
+                let len: isize = s.parse().ok()?;
+                if len >= 0 {
+                    let len = len as usize;
+                    if self.pos + len + 2 > self.input.len() {
+                        return None;
+                    }
+                    let full_data = &self.input[self.pos..self.pos + len];
+                    self.pos += len;
+                    if self.input[self.pos] == b'\r' && self.input[self.pos + 1] == b'\n' {
+                        self.pos += 2;
+                    } else {
+                        return None;
+                    }
+                    if full_data.len() >= 4 && full_data[3] == b':' {
+                        let format = std::str::from_utf8(&full_data[..3]).ok()?.to_string();
+                        let data = full_data[4..].to_vec();
+                        Some(Resp::VerbatimString { format, data })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            b'%' => {
+                let line = self.read_line()?;
+                let s = std::str::from_utf8(line).ok()?;
+                let len: isize = s.parse().ok()?;
+                if len >= 0 {
+                    let len = len as usize;
+                    let mut entries = Vec::with_capacity(len);
+                    for _ in 0..len {
+                        let key = self.parse()?;
+                        let val = self.parse()?;
+                        entries.push((key, val));
+                    }
+                    Some(Resp::Map(entries))
+                } else {
+                    None
+                }
+            }
+            b'|' => {
+                let line = self.read_line()?;
+                let s = std::str::from_utf8(line).ok()?;
+                let len: isize = s.parse().ok()?;
+                if len >= 0 {
+                    let len = len as usize;
+                    let mut attribs = Vec::with_capacity(len);
+                    for _ in 0..len {
+                        let key = self.parse()?;
+                        let val = self.parse()?;
+                        attribs.push((key, val));
+                    }
+                    let value = Box::new(self.parse()?);
+                    Some(Resp::Attributes { attribs, value })
+                } else {
+                    None
+                }
+            }
+            b'~' => {
+                let line = self.read_line()?;
+                let s = std::str::from_utf8(line).ok()?;
+                let len: isize = s.parse().ok()?;
+                if len >= 0 {
+                    let len = len as usize;
+                    let mut arr = Vec::with_capacity(len);
+                    for _ in 0..len {
+                        let item = self.parse()?;
+                        arr.push(item);
+                    }
+                    Some(Resp::Set(arr))
+                } else {
+                    None
+                }
+            }
+            b'>' => {
+                let line = self.read_line()?;
+                let s = std::str::from_utf8(line).ok()?;
+                let len: isize = s.parse().ok()?;
+                if len >= 0 {
+                    let len = len as usize;
+                    let mut arr = Vec::with_capacity(len);
+                    for _ in 0..len {
+                        let item = self.parse()?;
+                        arr.push(item);
+                    }
+                    Some(Resp::Push(arr))
+                } else {
+                    None
+                }
+            }
             _ => {
                 self.pos -= 1;
                 let line = self.read_line()?;
@@ -137,27 +268,38 @@ impl<'a> RespParser<'a> {
     }
 }
 
+fn extract_string(item: Resp) -> Option<String> {
+    match item {
+        Resp::BulkString(Some(bytes)) => String::from_utf8(bytes).ok(),
+        Resp::SimpleString(s) => Some(s),
+        Resp::BigNumber(s) => Some(s),
+        Resp::BulkError(Some(bytes)) => String::from_utf8(bytes).ok(),
+        Resp::VerbatimString { data, .. } => String::from_utf8(data).ok(),
+        Resp::Attributes { value, .. } => extract_string(*value),
+        _ => None,
+    }
+}
+
+fn extract_array(item: Resp) -> Option<Vec<Resp>> {
+    match item {
+        Resp::Array(Some(arr)) => Some(arr),
+        Resp::Set(arr) => Some(arr),
+        Resp::Push(arr) => Some(arr),
+        Resp::Attributes { value, .. } => extract_array(*value),
+        _ => None,
+    }
+}
+
 pub fn parse_to_args(buf: &[u8]) -> Option<Vec<String>> {
     let mut parser = RespParser::new(buf);
     let resp = parser.parse()?;
-    match resp {
-        Resp::Array(Some(arr)) => {
-            let mut args = Vec::new();
-            for item in arr {
-                match item {
-                    Resp::BulkString(Some(bytes)) => {
-                        args.push(String::from_utf8(bytes).ok()?);
-                    }
-                    Resp::SimpleString(s) => {
-                        args.push(s);
-                    }
-                    _ => return None,
-                }
-            }
-            Some(args)
+    if let Some(arr) = extract_array(resp.clone()) {
+        let mut args = Vec::new();
+        for item in arr {
+            args.push(extract_string(item)?);
         }
-        Resp::BulkString(Some(bytes)) => Some(vec![String::from_utf8(bytes).ok()?]),
-        Resp::SimpleString(s) => Some(vec![s]),
-        _ => None,
+        Some(args)
+    } else {
+        extract_string(resp).map(|s| vec![s])
     }
 }
