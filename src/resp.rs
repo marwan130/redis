@@ -12,9 +12,15 @@ pub enum Resp {
     Double(f64),
     BigNumber(String),
     BulkError(Option<Vec<u8>>),
-    VerbatimString { format: String, data: Vec<u8> },
+    VerbatimString {
+        format: String,
+        data: Vec<u8>,
+    },
     Map(Vec<(Resp, Resp)>),
-    Attributes { attribs: Vec<(Resp, Resp)>, value: Box<Resp> },
+    Attributes {
+        attribs: Vec<(Resp, Resp)>,
+        value: Box<Resp>,
+    },
     Set(Vec<Resp>),
     Push(Vec<Resp>),
 }
