@@ -8,8 +8,18 @@ use tokio::sync::Semaphore;
 
 const MAX_CONNECTIONS: usize = 1000;
 
+#[derive(Clone, Debug)]
+enum redisValue {
+    String(String),
+    List(Vec<String>),
+    Set(Vec<String>),
+    Hash(HashMap<String, String>),
+    SortedSet(Vec<(String, String)>),
+    Stream(Vec<String>),
+}
+
 struct DbEntry {
-    value: String,
+    value: redisValue,
     expires_at: Option<Instant>,
 }
 
@@ -64,7 +74,7 @@ async fn main() {
                                         db.lock().unwrap().insert(
                                             key,
                                             DbEntry {
-                                                value: val,
+                                                value: redisValue::String(val),
                                                 expires_at,
                                             },
                                         );
@@ -90,8 +100,11 @@ async fn main() {
                                                 None => None,
                                             };
                                             match response {
-                                                Some(val) => {
+                                                Some(redisValue::String(val)) => {
                                                     format!("${}\r\n{}\r\n", val.len(), val)
+                                                }
+                                                Some(_) => {
+                                                    "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n".to_string()
                                                 }
                                                 None => {
                                                     db_guard.remove(key);
@@ -99,6 +112,45 @@ async fn main() {
                                                 }
                                             }
                                         };
+                                        if stream.write_all(response_str.as_bytes()).await.is_err()
+                                        {
+                                            break;
+                                        }
+                                    } else if command == "RPUSH" && args.len() > 2 {
+                                        let key = args[1].clone();
+                                        let elements = args[2..].to_vec();
+
+                                        let response_str = {
+                                            let mut db_guard = db.lock().unwrap();
+
+                                            let is_expired =
+                                                db_guard.get(&key).map_or(false, |e| {
+                                                    e.expires_at
+                                                        .map_or(false, |exp| Instant::now() >= exp)
+                                                });
+                                            if is_expired {
+                                                db_guard.remove(&key);
+                                            }
+
+                                            match db_guard.get_mut(&key) {
+                                                Some(entry) => match &mut entry.value {
+                                                    redisValue::List(list) => {
+                                                        list.extend(elements);
+                                                        format!(":{}\r\n", list.len())
+                                                    }
+                                                    _ => "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n".to_string(),
+                                                },
+                                                None => {
+                                                    let len = elements.len();
+                                                    db_guard.insert(key, DbEntry {
+                                                        value: redisValue::List(elements),
+                                                        expires_at: None,
+                                                    });
+                                                    format!(":{}\r\n", len)
+                                                }
+                                            }
+                                        };
+
                                         if stream.write_all(response_str.as_bytes()).await.is_err()
                                         {
                                             break;
